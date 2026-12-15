@@ -1390,7 +1390,12 @@ void obs_shutdown(void)
 {
 	struct obs_module *module;
 
-	obs_wait_for_destroy_queue();
+	/* Finish queued GPU encoder stops before unloading modules and freeing encoders. */
+	pthread_mutex_lock(&obs->data.encoders_mutex);
+	obs->data.gpu_encoder_stop_queue_closed = true;
+	pthread_mutex_unlock(&obs->data.encoders_mutex);
+	if (!obs_wait_for_destroy_queue())
+		os_task_queue_wait(obs->destruction_task_thread);
 
 	for (size_t i = 0; i < obs->source_types.num; i++) {
 		struct obs_source_info *item = &obs->source_types.array[i];

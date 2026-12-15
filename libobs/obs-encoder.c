@@ -678,6 +678,8 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 		return false;
 	}
 
+	if (os_atomic_load_bool(&encoder->gpu_stop_pending))
+		return false;
 	if (encoder_active(encoder))
 		return true;
 	if (encoder->initialized)
@@ -811,7 +813,7 @@ static inline void obs_encoder_start_internal(obs_encoder_t *encoder, encoded_ca
 	struct encoder_callback cb = {false, new_packet, param};
 	bool first = false;
 
-	if (!encoder->context.data || !encoder->media)
+	if (!encoder->context.data || !encoder->media || os_atomic_load_bool(&encoder->gpu_stop_pending))
 		return;
 
 	pthread_mutex_lock(&encoder->callbacks_mutex);
@@ -1369,26 +1371,81 @@ static inline void send_packet(struct obs_encoder *encoder, struct encoder_callb
 	profile_end(send_packet_name);
 }
 
+static void signal_encoder_failure(obs_encoder_t *encoder)
+{
+	DARRAY(obs_output_t *) outputs;
+	da_init(outputs);
+
+	pthread_mutex_lock(&encoder->outputs_mutex);
+	for (size_t i = 0; i < encoder->outputs.num; i++) {
+		obs_output_t *output = obs_output_get_ref(encoder->outputs.array[i]);
+		if (output)
+			da_push_back(outputs, &output);
+	}
+	pthread_mutex_unlock(&encoder->outputs_mutex);
+
+	for (size_t i = 0; i < outputs.num; i++) {
+		obs_output_t *output = outputs.array[i];
+		obs_output_force_stop(output);
+
+		pthread_mutex_lock(&output->interleaved_mutex);
+		output->info.encoded_packet(output->context.data, NULL);
+		pthread_mutex_unlock(&output->interleaved_mutex);
+		obs_output_release(output);
+	}
+	da_free(outputs);
+}
+
+static void clear_encoder_callbacks(obs_encoder_t *encoder)
+{
+	pthread_mutex_lock(&encoder->callbacks_mutex);
+	da_free(encoder->callbacks);
+	pthread_mutex_unlock(&encoder->callbacks_mutex);
+}
+
 void full_stop(struct obs_encoder *encoder)
 {
 	if (encoder) {
-		pthread_mutex_lock(&encoder->outputs_mutex);
-		for (size_t i = 0; i < encoder->outputs.num; i++) {
-			struct obs_output *output = encoder->outputs.array[i];
-			obs_output_force_stop(output);
-
-			pthread_mutex_lock(&output->interleaved_mutex);
-			output->info.encoded_packet(output->context.data, NULL);
-			pthread_mutex_unlock(&output->interleaved_mutex);
-		}
-		pthread_mutex_unlock(&encoder->outputs_mutex);
-
-		pthread_mutex_lock(&encoder->callbacks_mutex);
-		da_free(encoder->callbacks);
-		pthread_mutex_unlock(&encoder->callbacks_mutex);
-
+		signal_encoder_failure(encoder);
+		clear_encoder_callbacks(encoder);
 		remove_connection(encoder, false);
 	}
+}
+
+static void stop_failed_gpu_encoder(void *data)
+{
+	obs_encoder_t *encoder = data;
+
+	if (encoder_active(encoder))
+		signal_encoder_failure(encoder);
+
+	/* The output may have already stopped this encoder through obs_encoder_stop. */
+	pthread_mutex_lock(&encoder->init_mutex);
+	if (encoder_active(encoder)) {
+		clear_encoder_callbacks(encoder);
+		remove_connection(encoder, true);
+	}
+	os_atomic_set_bool(&encoder->gpu_stop_pending, false);
+	pthread_mutex_unlock(&encoder->init_mutex);
+	obs_encoder_release(encoder);
+}
+
+void obs_encoder_queue_gpu_stop(obs_encoder_t *encoder)
+{
+	if (os_atomic_exchange_bool(&encoder->gpu_stop_pending, true))
+		return;
+
+	blog(LOG_ERROR, "Error encoding with encoder '%s'", encoder->context.name);
+
+	/* stop_gpu_encode waits for the GPU thread to finish the current iteration. */
+	obs_encoder_t *ref = obs_encoder_get_ref(encoder);
+	pthread_mutex_lock(&obs->data.encoders_mutex);
+	bool queued = !obs->data.gpu_encoder_stop_queue_closed &&
+		      os_task_queue_queue_task(obs->destruction_task_thread, stop_failed_gpu_encoder, ref);
+	pthread_mutex_unlock(&obs->data.encoders_mutex);
+
+	if (!queued)
+		obs_encoder_release(ref);
 }
 
 void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt)

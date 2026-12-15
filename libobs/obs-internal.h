@@ -487,6 +487,7 @@ struct obs_core_data {
 	pthread_mutex_t displays_mutex;
 	pthread_mutex_t outputs_mutex;
 	pthread_mutex_t encoders_mutex;
+	bool gpu_encoder_stop_queue_closed;
 	pthread_mutex_t services_mutex;
 	pthread_mutex_t audio_sources_mutex;
 	pthread_mutex_t draw_callbacks_mutex;
@@ -1399,6 +1400,7 @@ struct obs_encoder {
 
 	volatile bool active;
 	volatile bool paused;
+	volatile bool gpu_stop_pending;
 	bool initialized;
 
 	/* indicates ownership of the info.id buffer */
@@ -1480,6 +1482,7 @@ extern void obs_encoder_remove_output(struct obs_encoder *encoder, struct obs_ou
 
 extern bool start_gpu_encode(obs_encoder_t *encoder);
 extern void stop_gpu_encode(obs_encoder_t *encoder);
+extern void obs_encoder_queue_gpu_stop(obs_encoder_t *encoder);
 
 extern bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const uint64_t *frame_cts);
 extern void send_off_encoder_packet(obs_encoder_t *encoder, bool success, bool received, struct encoder_packet *pkt);
